@@ -1,0 +1,4 @@
+.env
+deploy.py
+__pycache__/
+*.pyc
