@@ -4,63 +4,50 @@ import numpy as np
 import matplotlib.pyplot as plt
 import seaborn as sns
 import statsmodels.api as sm
-import statsmodels.formula.api as smf
-from statsmodels.stats.outliers_influence import variance_inflation_factor
-from statsmodels.stats.diagnostic import het_breuschpagan
-from patsy import dmatrices
+from statsmodels.tsa.arima.model import ARIMA
+from statsmodels.graphics.tsaplots import plot_acf
+from statsmodels.stats.diagnostic import acorr_ljungbox
 from pathlib import Path
 import os
 
-# --- Helper Functions (Copied from earlier cells for self-containment) ---
+# --- Helper Functions ---
 
 COLUMNS = ["timestamp", "instance_type", "os", "availability_zone", "price"]
 
 def get_cleaned_data_filepaths(data_dir: Path):
     return sorted(data_dir.glob("clean_*.csv"))
 
-# --- Modified Diagnostic Plot Function ---
-def plot_diagnostics_for_streamlit(model, title="Diagnostic Plots"):
+# --- ARIMA Diagnostic Plot Function ---
+def plot_arima_diagnostics_for_streamlit(model_fit, title="ARIMA Diagnostic Plots"):
     fig, ax = plt.subplots(2, 2, figsize=(14, 10))
     fig.suptitle(title, fontsize=16)
 
-    # Top Left: Residuals vs Fitted
-    sns.residplot(x=model.fittedvalues, y=model.resid, lowess=True,
-                  scatter_kws={'alpha': 0.1, 's': 5},
-                  line_kws={'color': 'red', 'lw': 2}, ax=ax[0, 0])
-    ax[0, 0].set_title('Residuals vs Fitted')
-    ax[0, 0].set_xlabel('Fitted values')
+    residuals = model_fit.resid
+
+    # Top Left: Residuals over Time
+    ax[0, 0].plot(residuals, color='blue', alpha=0.7)
+    ax[0, 0].axhline(0, color='red', linestyle='--')
+    ax[0, 0].set_title('Standardized Residuals Over Time')
+    ax[0, 0].set_xlabel('Observation Index')
     ax[0, 0].set_ylabel('Residuals')
 
-    # Top Right: Q-Q Plot
-    sm.qqplot(model.resid, line='45', fit=True, alpha=0.1, markersize=2, ax=ax[0, 1])
-    ax[0, 1].set_title('Normal Q-Q')
+    # Top Right: Normal Q-Q Plot
+    sm.qqplot(residuals, line='45', fit=True, alpha=0.3, markersize=3, ax=ax[0, 1])
+    ax[0, 1].set_title('Normal Q-Q Plot')
 
-    # Bottom Left: Scale-Location
-    model_norm_residuals = model.get_influence().resid_studentized_internal
-    model_norm_residuals_abs_sqrt = np.sqrt(np.abs(model_norm_residuals))
-    sns.regplot(x=model.fittedvalues, y=model_norm_residuals_abs_sqrt,
-                scatter_kws={'alpha': 0.1, 's': 5}, lowess=True,
-                line_kws={'color': 'red', 'lw': 2}, ax=ax[1, 0])
-    ax[1, 0].set_title('Scale-Location')
-    ax[1, 0].set_xlabel('Fitted values')
-    ax[1, 0].set_ylabel('Sqrt(|Standardized Residuals|)')
+    # Bottom Left: Histogram + KDE of Residuals
+    sns.histplot(residuals, kde=True, ax=ax[1, 0], color='purple', stat="density")
+    ax[1, 0].set_title('Residual Density vs Normal')
+    ax[1, 0].set_xlabel('Residuals')
 
-    # Bottom Right: Residuals vs Leverage
-    leverage = model.get_influence().hat_matrix_diag
-    sns.regplot(x=leverage, y=model_norm_residuals,
-                scatter_kws={'alpha': 0.1, 's': 5}, lowess=True,
-                line_kws={'color': 'red', 'lw': 2}, ax=ax[1, 1])
-    ax[1, 1].set_title('Residuals vs Leverage')
-    ax[1, 1].set_xlabel('Leverage')
-    ax[1, 1].set_ylabel('Standardized Residuals')
+    # Bottom Right: Autocorrelation (ACF) of Residuals
+    plot_acf(residuals.dropna(), ax=ax[1, 1], lags=min(20, max(1, len(residuals) - 1)))
+    ax[1, 1].set_title('Residual Autocorrelation (ACF)')
 
     plt.tight_layout()
     return fig
 
-# --- Main Modeling Function ---
-
-# Pre-define a common formula for the model
-MODEL_FORMULA = 'log_price ~ is_observed + is_price_outlier + availability_zone + instance_type + os'
+# --- Main Modeling Function using ARIMA ---
 
 def generate_dashboard_content(
     selected_region_file: str,
@@ -83,8 +70,8 @@ def generate_dashboard_content(
 
     model_summary_text = "Model not trained or summary unavailable."
     data_head_df = pd.DataFrame([["No training data available."]], columns=["Info"])
-    vif_data_df = pd.DataFrame([["VIF data not available."]], columns=["Info"])
-    bp_test_results_text = "Breusch-Pagan test results not available."
+    criteria_data_df = pd.DataFrame([["Model Criteria data not available."]], columns=["Info"])
+    ljung_box_results_text = "Ljung-Box test results not available."
 
     try:
         # Load the specified cleaned data
@@ -99,61 +86,73 @@ def generate_dashboard_content(
             }
         )
         df['timestamp'] = pd.to_datetime(df['timestamp'])
-        # Apply log transformation to the price for modeling
-        # Replace 0 prices with NaN before log transformation, then drop rows with NaN log_price
-        df['log_price'] = np.log(df['price'].replace(0, np.nan))
-        df = df.dropna(subset=['log_price']).copy() # Filter rows with NaN log_price
-
+        
         # Ensure selected categories exist in the dataframe
         if selected_az not in df['availability_zone'].cat.categories or \
            selected_instance not in df['instance_type'].cat.categories or \
            selected_os not in df['os'].cat.categories:
-            return (forecast_plot_fig, diagnostics_plot_fig, "Error: Selected combination not found in data. Please check inputs.", data_head_df, vif_data_df, bp_test_results_text)
+            return (forecast_plot_fig, diagnostics_plot_fig, "Error: Selected combination not found in data. Please check inputs.", data_head_df, criteria_data_df, ljung_box_results_text)
 
-        # Filter historical subset
+        # Filter historical subset for the specific series
         historical_subset = df[
             (df['availability_zone'] == selected_az) &
             (df['instance_type'] == selected_instance) &
             (df['os'] == selected_os)
         ].copy()
-        historical_subset['timestamp'] = pd.to_datetime(historical_subset['timestamp'])
+        
+        historical_subset = historical_subset.sort_values('timestamp').reset_index(drop=True)
 
         if historical_subset.empty:
-            return (forecast_plot_fig, diagnostics_plot_fig, "Error: No historical data for this specific configuration.", data_head_df, vif_data_df, bp_test_results_text)
+            return (forecast_plot_fig, diagnostics_plot_fig, "Error: No historical data for this specific configuration.", data_head_df, criteria_data_df, ljung_box_results_text)
 
-        # Train the model
-        model_for_forecast = smf.ols(formula=MODEL_FORMULA, data=df).fit()
-        model_summary_text = str(model_for_forecast.summary())
+        # Apply log transformation to the price for modeling
+        historical_subset['log_price'] = np.log(historical_subset['price'].replace(0, np.nan))
+        historical_subset = historical_subset.dropna(subset=['log_price']).reset_index(drop=True)
 
-        # Generate future data and predictions
+        # Train ARIMA model on the series
+        # We try ARIMA(1, 1, 1), fallback to ARIMA(1, 0, 0) if fitting fails
+        try:
+            model = ARIMA(historical_subset['log_price'], order=(1, 1, 1))
+            model_fit = model.fit()
+        except Exception:
+            model = ARIMA(historical_subset['log_price'], order=(1, 0, 0))
+            model_fit = model.fit()
+
+        model_summary_text = str(model_fit.summary())
+
+        # Generate 24-step out-of-sample forecast
+        forecast_steps = 24
         last_historical_time = historical_subset['timestamp'].max()
-        future_start_time = last_historical_time + pd.Timedelta(hours=1)
-        future_end_time = future_start_time + pd.Timedelta(hours=23)
-        future_timestamps = pd.date_range(start=future_start_time, end=future_end_time, freq='h')
+        future_timestamps = pd.date_range(
+            start=last_historical_time + pd.Timedelta(hours=1),
+            periods=forecast_steps,
+            freq='h'
+        )
+
+        forecast_res = model_fit.get_forecast(steps=forecast_steps)
+        pred_mean_log = forecast_res.predicted_mean
+        conf_int_log = forecast_res.conf_int(alpha=0.05)
 
         future_data = pd.DataFrame({
             'timestamp': future_timestamps,
-            'is_observed': True,
-            'is_price_outlier': False,
-            'availability_zone': selected_az,
-            'instance_type': selected_instance,
-            'os': selected_os
+            'predicted_price': np.exp(pred_mean_log).values,
+            'lower_ci': np.exp(conf_int_log.iloc[:, 0]).values,
+            'upper_ci': np.exp(conf_int_log.iloc[:, 1]).values
         })
 
-        for col in ['availability_zone', 'instance_type', 'os']:
-            future_data[col] = pd.Categorical(future_data[col], categories=df[col].cat.categories)
-
-        future_log_predictions = model_for_forecast.predict(future_data)
-        future_data['predicted_price'] = np.exp(future_log_predictions).values
-
-        # Plot Forecast
+        # Plot Forecast with Confidence Intervals
         forecast_plot_fig, ax_forecast = plt.subplots(figsize=(15, 7))
-        # Ensure 'price' column exists in historical_subset for plotting
-        if 'price' not in historical_subset.columns:
-            historical_subset['price'] = np.exp(historical_subset['log_price'])
         sns.lineplot(x='timestamp', y='price', data=historical_subset, label='Historical Price', color='blue', ax=ax_forecast)
-        sns.lineplot(x='timestamp', y='predicted_price', data=future_data, label='Forecasted Price', color='red', linestyle='--', ax=ax_forecast)
-        ax_forecast.set_title(f'Historical vs. Forecasted AWS Spot Prices for {selected_instance} ({selected_os}) in {selected_az}')
+        sns.lineplot(x='timestamp', y='predicted_price', data=future_data, label='ARIMA Forecast', color='red', linestyle='--', ax=ax_forecast)
+        ax_forecast.fill_between(
+            future_data['timestamp'],
+            future_data['lower_ci'],
+            future_data['upper_ci'],
+            color='red',
+            alpha=0.2,
+            label='95% Confidence Interval'
+        )
+        ax_forecast.set_title(f'ARIMA Historical vs. Forecasted AWS Spot Prices for {selected_instance} ({selected_os}) in {selected_az}')
         ax_forecast.set_xlabel('Timestamp')
         ax_forecast.set_ylabel('Price')
         ax_forecast.grid(True)
@@ -162,34 +161,53 @@ def generate_dashboard_content(
         plt.tight_layout()
 
         # Generate Diagnostic Plots
-        diagnostics_plot_fig = plot_diagnostics_for_streamlit(model_for_forecast, title=f"{selected_region_file.replace('clean_', '').replace('.csv', '')} Diagnostics")
+        diagnostics_plot_fig = plot_arima_diagnostics_for_streamlit(
+            model_fit,
+            title=f"ARIMA Diagnostics: {selected_instance} ({selected_os}) - {selected_az}"
+        )
 
-        # Other diagnostic data
-        data_head_df = df.head()
-        y_ols, X_ols = dmatrices(MODEL_FORMULA, data=df, return_type='dataframe')
-        vif_data_df = pd.DataFrame()
-        vif_data_df["Variable"] = X_ols.columns
-        # Skip Intercept for VIF calculation as it can be arbitrarily high and not indicative of multicollinearity between predictors
-        vif_data_df["VIF"] = [variance_inflation_factor(X_ols.values, i) for i in range(X_ols.shape[1])]
-        bp_test = het_breuschpagan(model_for_forecast.resid, model_for_forecast.model.exog)
-        bp_test_results_text = f"Lagrange Multiplier Statistic: {bp_test[0]:.4f}\nP-value: {bp_test[1]:.4f}"
+        # Training Data Head
+        data_head_df = historical_subset[['timestamp', 'availability_zone', 'instance_type', 'os', 'price', 'log_price']].head(10)
+
+        # Model Selection & Information Criteria
+        criteria_data_df = pd.DataFrame({
+            "Metric": ["AIC (Akaike Information Criterion)", "BIC (Bayesian Information Criterion)", "HQIC (Hannan-Quinn Info Criterion)", "Log-Likelihood", "No. Observations"],
+            "Value": [
+                f"{model_fit.aic:.4f}",
+                f"{model_fit.bic:.4f}",
+                f"{model_fit.hqic:.4f}",
+                f"{model_fit.llf:.4f}",
+                f"{model_fit.nobs}"
+            ]
+        })
+
+        # Ljung-Box Test for Serial Correlation in Residuals
+        lb_test = acorr_ljungbox(model_fit.resid.dropna(), lags=[10], return_df=True)
+        lb_stat = lb_test['lb_stat'].iloc[0]
+        lb_pvalue = lb_test['lb_pvalue'].iloc[0]
+        ljung_box_results_text = (
+            f"Ljung-Box Test (lag=10):\n"
+            f"Statistic: {lb_stat:.4f}\n"
+            f"P-value: {lb_pvalue:.4f}\n\n"
+            f"Interpretation: {'Residuals display independence (no significant autocorrelation).' if lb_pvalue > 0.05 else 'Residuals exhibit remaining autocorrelation.'}"
+        )
 
     except Exception as e:
         model_summary_text = f"An error occurred: {e}"
-        print(model_summary_text) # For debugging in console
+        print(model_summary_text)
 
-    return (forecast_plot_fig, diagnostics_plot_fig, model_summary_text, data_head_df, vif_data_df, bp_test_results_text)
+    return (forecast_plot_fig, diagnostics_plot_fig, model_summary_text, data_head_df, criteria_data_df, ljung_box_results_text)
 
 # --- Streamlit Interface Setup ---
 
 st.set_page_config(
-    page_title="AWS Spot Price Forecast & Diagnostics",
+    page_title="AWS Spot Price ARIMA Forecast & Diagnostics",
     page_icon="📈",
     layout="wide"
 )
 
-st.title("AWS Spot Price Forecast Dashboard")
-st.markdown("Select a region, availability zone, instance type, and OS to generate a price forecast and diagnostic plots.")
+st.title("AWS Spot Price ARIMA Forecast Dashboard")
+st.markdown("Select a region, availability zone, instance type, and OS to generate an ARIMA time-series price forecast and diagnostic metrics.")
 
 # Get available region files from the data directory
 data_dir_path = Path(__file__).parent / 'data'
@@ -257,7 +275,7 @@ with col4:
 st.markdown("---")
 
 # Run button
-submit_clicked = st.button("Generate Forecast and Diagnostics", type="primary")
+submit_clicked = st.button("Generate ARIMA Forecast and Diagnostics", type="primary")
 
 # Check if inputs have changed since last submit
 inputs_changed = False
@@ -268,7 +286,7 @@ if 'last_inputs' in st.session_state:
 
 # If inputs changed, clear the stored forecast results to avoid displaying stale data
 if inputs_changed:
-    for key in ['forecast_plot_fig', 'diagnostics_plot_fig', 'model_summary_text', 'data_head_df', 'vif_data_df', 'bp_test_results_text']:
+    for key in ['forecast_plot_fig', 'diagnostics_plot_fig', 'model_summary_text', 'data_head_df', 'criteria_data_df', 'ljung_box_results_text']:
         if key in st.session_state:
             del st.session_state[key]
 
@@ -276,8 +294,8 @@ if inputs_changed:
 if submit_clicked or 'forecast_plot_fig' in st.session_state:
     # Run the forecast if the button was clicked
     if submit_clicked:
-        with st.spinner("Training model and generating dashboard..."):
-            forecast_plot_fig, diagnostics_plot_fig, model_summary_text, data_head_df, vif_data_df, bp_test_results_text = generate_dashboard_content(
+        with st.spinner("Training ARIMA model and generating forecast..."):
+            forecast_plot_fig, diagnostics_plot_fig, model_summary_text, data_head_df, criteria_data_df, ljung_box_results_text = generate_dashboard_content(
                 selected_region_file,
                 selected_az,
                 selected_instance,
@@ -287,8 +305,8 @@ if submit_clicked or 'forecast_plot_fig' in st.session_state:
             st.session_state.diagnostics_plot_fig = diagnostics_plot_fig
             st.session_state.model_summary_text = model_summary_text
             st.session_state.data_head_df = data_head_df
-            st.session_state.vif_data_df = vif_data_df
-            st.session_state.bp_test_results_text = bp_test_results_text
+            st.session_state.criteria_data_df = criteria_data_df
+            st.session_state.ljung_box_results_text = ljung_box_results_text
             st.session_state.last_inputs = current_inputs
 
     # Show results in tabs
@@ -297,20 +315,20 @@ if submit_clicked or 'forecast_plot_fig' in st.session_state:
         "Diagnostic Plots", 
         "Model Summary", 
         "Training Data Head", 
-        "VIF Data", 
-        "Breusch-Pagan Test"
+        "Information Criteria (AIC/BIC)", 
+        "Ljung-Box Test"
     ])
 
     with tab1:
-        st.subheader("Historical vs. Forecasted AWS Spot Prices")
+        st.subheader("Historical vs. ARIMA Forecasted AWS Spot Prices")
         st.pyplot(st.session_state.forecast_plot_fig)
 
     with tab2:
-        st.subheader("Model Diagnostic Plots")
+        st.subheader("ARIMA Residual Diagnostic Plots")
         st.pyplot(st.session_state.diagnostics_plot_fig)
 
     with tab3:
-        st.subheader("Model OLS Regression Summary")
+        st.subheader("ARIMA Model Summary")
         st.code(st.session_state.model_summary_text)
 
     with tab4:
@@ -318,11 +336,11 @@ if submit_clicked or 'forecast_plot_fig' in st.session_state:
         st.dataframe(st.session_state.data_head_df)
 
     with tab5:
-        st.subheader("Variance Inflation Factors (VIF)")
-        st.dataframe(st.session_state.vif_data_df)
+        st.subheader("Model Information Criteria")
+        st.dataframe(st.session_state.criteria_data_df)
 
     with tab6:
-        st.subheader("Breusch-Pagan Test Results")
-        st.text(st.session_state.bp_test_results_text)
+        st.subheader("Ljung-Box Autocorrelation Test Results")
+        st.text(st.session_state.ljung_box_results_text)
 else:
-    st.info("Click the 'Generate Forecast and Diagnostics' button to start.")
+    st.info("Click the 'Generate ARIMA Forecast and Diagnostics' button to start.")
