@@ -17,8 +17,8 @@ COLUMNS = ["timestamp", "instance_type", "os", "availability_zone", "price"]
 def get_cleaned_data_filepaths(data_dir: Path):
     return sorted(data_dir.glob("clean_*.csv"))
 
-# --- ARIMA Diagnostic Plot Function ---
-def plot_arima_diagnostics_for_streamlit(model_fit, title="ARIMA Diagnostic Plots"):
+# --- ARIMA/SARIMA Diagnostic Plot Function ---
+def plot_arima_diagnostics_for_streamlit(model_fit, title="Diagnostic Plots"):
     fig, ax = plt.subplots(2, 2, figsize=(14, 10))
     fig.suptitle(title, fontsize=16)
 
@@ -47,13 +47,15 @@ def plot_arima_diagnostics_for_streamlit(model_fit, title="ARIMA Diagnostic Plot
     plt.tight_layout()
     return fig
 
-# --- Main Modeling Function using ARIMA ---
+# --- Main Modeling Function using ARIMA/SARIMA ---
 
 def generate_dashboard_content(
     selected_region_file: str,
     selected_az: str,
     selected_instance: str,
-    selected_os: str
+    selected_os: str,
+    model_type: str = "ARIMA",
+    clean_data: bool = False
 ):
     # Initialize default outputs
     forecast_plot_fig = plt.figure(figsize=(10, 2))
@@ -72,6 +74,7 @@ def generate_dashboard_content(
     data_head_df = pd.DataFrame([["No training data available."]], columns=["Info"])
     criteria_data_df = pd.DataFrame([["Model Criteria data not available."]], columns=["Info"])
     ljung_box_results_text = "Ljung-Box test results not available."
+    cleaning_summary_text = "Advanced data cleaning was not enabled."
 
     try:
         # Load the specified cleaned data
@@ -91,7 +94,7 @@ def generate_dashboard_content(
         if selected_az not in df['availability_zone'].cat.categories or \
            selected_instance not in df['instance_type'].cat.categories or \
            selected_os not in df['os'].cat.categories:
-            return (forecast_plot_fig, diagnostics_plot_fig, "Error: Selected combination not found in data. Please check inputs.", data_head_df, criteria_data_df, ljung_box_results_text)
+            return (forecast_plot_fig, diagnostics_plot_fig, "Error: Selected combination not found in data. Please check inputs.", data_head_df, criteria_data_df, ljung_box_results_text, cleaning_summary_text)
 
         # Filter historical subset for the specific series
         historical_subset = df[
@@ -103,20 +106,59 @@ def generate_dashboard_content(
         historical_subset = historical_subset.sort_values('timestamp').reset_index(drop=True)
 
         if historical_subset.empty:
-            return (forecast_plot_fig, diagnostics_plot_fig, "Error: No historical data for this specific configuration.", data_head_df, criteria_data_df, ljung_box_results_text)
+            return (forecast_plot_fig, diagnostics_plot_fig, "Error: No historical data for this specific configuration.", data_head_df, criteria_data_df, ljung_box_results_text, cleaning_summary_text)
 
         # Apply log transformation to the price for modeling
         historical_subset['log_price'] = np.log(historical_subset['price'].replace(0, np.nan))
         historical_subset = historical_subset.dropna(subset=['log_price']).reset_index(drop=True)
 
-        # Train ARIMA model on the series
-        # We try ARIMA(1, 1, 1), fallback to ARIMA(1, 0, 0) if fitting fails
-        try:
-            model = ARIMA(historical_subset['log_price'], order=(1, 1, 1))
-            model_fit = model.fit()
-        except Exception:
-            model = ARIMA(historical_subset['log_price'], order=(1, 0, 0))
-            model_fit = model.fit()
+        # Optional Data Cleaning/Prep Pipeline
+        if clean_data:
+            logs = []
+            original_len = len(historical_subset)
+
+            # 1. Outlier Removal via IQR
+            q1 = historical_subset['price'].quantile(0.25)
+            q3 = historical_subset['price'].quantile(0.75)
+            iqr = q3 - q1
+            lower_bound = q1 - 1.5 * iqr
+            upper_bound = q3 + 1.5 * iqr
+            
+            filtered_subset = historical_subset[
+                (historical_subset['price'] >= lower_bound) & 
+                (historical_subset['price'] <= upper_bound)
+            ].copy()
+            outliers_removed = original_len - len(filtered_subset)
+            if outliers_removed > 0:
+                historical_subset = filtered_subset.reset_index(drop=True)
+                logs.append(f"[OK] Outlier Removal: Excluded {outliers_removed} price outliers outside [{lower_bound:.4f}, {upper_bound:.4f}].")
+
+            # 2. Resampling & Forward-Fill Imputation
+            historical_subset = historical_subset.set_index('timestamp')
+            # Resample to hourly and forward-fill values
+            historical_subset = historical_subset.resample('h').ffill().reset_index()
+            logs.append("[OK] Hourly Resampling: Converted series to strict hourly timestamps and imputed intermediate gaps using forward-fill.")
+
+            cleaning_summary_text = "\n".join(logs)
+        else:
+            cleaning_summary_text = "Advanced data cleaning and preparation was disabled. Using raw filtered historical dataset."
+
+        # Train selected model on the series
+        if model_type == "SARIMA":
+            try:
+                # 24 indicates 24-hour daily seasonality in hourly AWS Spot Price data
+                model = ARIMA(historical_subset['log_price'], order=(1, 1, 1), seasonal_order=(1, 1, 1, 24))
+                model_fit = model.fit()
+            except Exception:
+                model = ARIMA(historical_subset['log_price'], order=(1, 0, 0), seasonal_order=(1, 0, 0, 24))
+                model_fit = model.fit()
+        else:
+            try:
+                model = ARIMA(historical_subset['log_price'], order=(1, 1, 1))
+                model_fit = model.fit()
+            except Exception:
+                model = ARIMA(historical_subset['log_price'], order=(1, 0, 0))
+                model_fit = model.fit()
 
         model_summary_text = str(model_fit.summary())
 
@@ -143,7 +185,7 @@ def generate_dashboard_content(
         # Plot Forecast with Confidence Intervals
         forecast_plot_fig, ax_forecast = plt.subplots(figsize=(15, 7))
         sns.lineplot(x='timestamp', y='price', data=historical_subset, label='Historical Price', color='blue', ax=ax_forecast)
-        sns.lineplot(x='timestamp', y='predicted_price', data=future_data, label='ARIMA Forecast', color='red', linestyle='--', ax=ax_forecast)
+        sns.lineplot(x='timestamp', y='predicted_price', data=future_data, label=f'{model_type} Forecast', color='red', linestyle='--', ax=ax_forecast)
         ax_forecast.fill_between(
             future_data['timestamp'],
             future_data['lower_ci'],
@@ -152,7 +194,7 @@ def generate_dashboard_content(
             alpha=0.2,
             label='95% Confidence Interval'
         )
-        ax_forecast.set_title(f'ARIMA Historical vs. Forecasted AWS Spot Prices for {selected_instance} ({selected_os}) in {selected_az}')
+        ax_forecast.set_title(f'{model_type} Historical vs. Forecasted AWS Spot Prices for {selected_instance} ({selected_os}) in {selected_az}')
         ax_forecast.set_xlabel('Timestamp')
         ax_forecast.set_ylabel('Price')
         ax_forecast.grid(True)
@@ -163,7 +205,7 @@ def generate_dashboard_content(
         # Generate Diagnostic Plots
         diagnostics_plot_fig = plot_arima_diagnostics_for_streamlit(
             model_fit,
-            title=f"ARIMA Diagnostics: {selected_instance} ({selected_os}) - {selected_az}"
+            title=f"{model_type} Diagnostics: {selected_instance} ({selected_os}) - {selected_az}"
         )
 
         # Training Data Head
@@ -196,18 +238,18 @@ def generate_dashboard_content(
         model_summary_text = f"An error occurred: {e}"
         print(model_summary_text)
 
-    return (forecast_plot_fig, diagnostics_plot_fig, model_summary_text, data_head_df, criteria_data_df, ljung_box_results_text)
+    return (forecast_plot_fig, diagnostics_plot_fig, model_summary_text, data_head_df, criteria_data_df, ljung_box_results_text, cleaning_summary_text)
 
 # --- Streamlit Interface Setup ---
 
 st.set_page_config(
-    page_title="AWS Spot Price ARIMA Forecast & Diagnostics",
+    page_title="AWS Spot Price Forecast & Diagnostics",
     page_icon="📈",
     layout="wide"
 )
 
-st.title("AWS Spot Price ARIMA Forecast Dashboard")
-st.markdown("Select a region, availability zone, instance type, and OS to generate an ARIMA time-series price forecast and diagnostic metrics.")
+st.title("AWS Spot Price Forecast Dashboard")
+st.markdown("Select a region, availability zone, instance type, OS, and model type to generate a time-series price forecast and diagnostic metrics.")
 
 # Get available region files from the data directory
 data_dir_path = Path(__file__).parent / 'data'
@@ -218,7 +260,7 @@ if not available_region_files:
     st.stop()
 
 # Layout inputs in columns
-col1, col2, col3, col4 = st.columns(4)
+col1, col2, col3, col4, col5 = st.columns(5)
 
 with col1:
     selected_region_file = st.selectbox(
@@ -272,21 +314,36 @@ with col4:
         index=0 if available_oss else None
     )
 
+with col5:
+    selected_model_type = st.selectbox(
+        "Select Model Type",
+        options=["ARIMA", "SARIMA"],
+        index=0
+    )
+
+# Additional Pipeline Settings Expander
+with st.expander("Data Cleaning & Pipeline Configuration"):
+    enable_cleaning = st.checkbox(
+        "Enable Advanced Data Cleaning & Prep",
+        value=False,
+        help="Enables outlier removal via IQR and hourly timestamp resampling/forward-fill imputation."
+    )
+
 st.markdown("---")
 
 # Run button
-submit_clicked = st.button("Generate ARIMA Forecast and Diagnostics", type="primary")
+submit_clicked = st.button("Generate Forecast and Diagnostics", type="primary")
 
 # Check if inputs have changed since last submit
 inputs_changed = False
-current_inputs = (selected_region_file, selected_az, selected_instance, selected_os)
+current_inputs = (selected_region_file, selected_az, selected_instance, selected_os, selected_model_type, enable_cleaning)
 if 'last_inputs' in st.session_state:
     if st.session_state.last_inputs != current_inputs:
         inputs_changed = True
 
 # If inputs changed, clear the stored forecast results to avoid displaying stale data
 if inputs_changed:
-    for key in ['forecast_plot_fig', 'diagnostics_plot_fig', 'model_summary_text', 'data_head_df', 'criteria_data_df', 'ljung_box_results_text']:
+    for key in ['forecast_plot_fig', 'diagnostics_plot_fig', 'model_summary_text', 'data_head_df', 'criteria_data_df', 'ljung_box_results_text', 'cleaning_summary_text']:
         if key in st.session_state:
             del st.session_state[key]
 
@@ -294,12 +351,14 @@ if inputs_changed:
 if submit_clicked or 'forecast_plot_fig' in st.session_state:
     # Run the forecast if the button was clicked
     if submit_clicked:
-        with st.spinner("Training ARIMA model and generating forecast..."):
-            forecast_plot_fig, diagnostics_plot_fig, model_summary_text, data_head_df, criteria_data_df, ljung_box_results_text = generate_dashboard_content(
+        with st.spinner(f"Training {selected_model_type} model and generating forecast..."):
+            forecast_plot_fig, diagnostics_plot_fig, model_summary_text, data_head_df, criteria_data_df, ljung_box_results_text, cleaning_summary_text = generate_dashboard_content(
                 selected_region_file,
                 selected_az,
                 selected_instance,
-                selected_os
+                selected_os,
+                selected_model_type,
+                enable_cleaning
             )
             st.session_state.forecast_plot_fig = forecast_plot_fig
             st.session_state.diagnostics_plot_fig = diagnostics_plot_fig
@@ -307,28 +366,30 @@ if submit_clicked or 'forecast_plot_fig' in st.session_state:
             st.session_state.data_head_df = data_head_df
             st.session_state.criteria_data_df = criteria_data_df
             st.session_state.ljung_box_results_text = ljung_box_results_text
+            st.session_state.cleaning_summary_text = cleaning_summary_text
             st.session_state.last_inputs = current_inputs
 
     # Show results in tabs
-    tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
+    tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs([
         "Forecast Plot", 
         "Diagnostic Plots", 
         "Model Summary", 
         "Training Data Head", 
         "Information Criteria (AIC/BIC)", 
-        "Ljung-Box Test"
+        "Ljung-Box Test",
+        "Data Pipeline Logs"
     ])
 
     with tab1:
-        st.subheader("Historical vs. ARIMA Forecasted AWS Spot Prices")
+        st.subheader(f"Historical vs. {selected_model_type} Forecasted AWS Spot Prices")
         st.pyplot(st.session_state.forecast_plot_fig)
 
     with tab2:
-        st.subheader("ARIMA Residual Diagnostic Plots")
+        st.subheader(f"{selected_model_type} Residual Diagnostic Plots")
         st.pyplot(st.session_state.diagnostics_plot_fig)
 
     with tab3:
-        st.subheader("ARIMA Model Summary")
+        st.subheader(f"{selected_model_type} Model Summary")
         st.code(st.session_state.model_summary_text)
 
     with tab4:
@@ -342,5 +403,9 @@ if submit_clicked or 'forecast_plot_fig' in st.session_state:
     with tab6:
         st.subheader("Ljung-Box Autocorrelation Test Results")
         st.text(st.session_state.ljung_box_results_text)
+
+    with tab7:
+        st.subheader("Data Cleaning & Pipeline Preprocessing logs")
+        st.info(st.session_state.cleaning_summary_text)
 else:
-    st.info("Click the 'Generate ARIMA Forecast and Diagnostics' button to start.")
+    st.info("Click the 'Generate Forecast and Diagnostics' button to start.")
