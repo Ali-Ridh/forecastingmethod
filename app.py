@@ -73,7 +73,7 @@ def generate_dashboard_content(
     model_summary_text = "Model not trained or summary unavailable."
     data_head_df = pd.DataFrame([["No training data available."]], columns=["Info"])
     criteria_data_df = pd.DataFrame([["Model Criteria data not available."]], columns=["Info"])
-    ljung_box_results_text = "Ljung-Box test results not available."
+    autocorr_test_results_text = "Autocorrelation test results not available."
     cleaning_summary_text = "Advanced data cleaning was not enabled."
 
     try:
@@ -94,7 +94,7 @@ def generate_dashboard_content(
         if selected_az not in df['availability_zone'].cat.categories or \
            selected_instance not in df['instance_type'].cat.categories or \
            selected_os not in df['os'].cat.categories:
-            return (forecast_plot_fig, diagnostics_plot_fig, "Error: Selected combination not found in data. Please check inputs.", data_head_df, criteria_data_df, ljung_box_results_text, cleaning_summary_text)
+            return (forecast_plot_fig, diagnostics_plot_fig, "Error: Selected combination not found in data. Please check inputs.", data_head_df, criteria_data_df, autocorr_test_results_text, cleaning_summary_text)
 
         # Filter historical subset for the specific series
         historical_subset = df[
@@ -106,7 +106,7 @@ def generate_dashboard_content(
         historical_subset = historical_subset.sort_values('timestamp').reset_index(drop=True)
 
         if historical_subset.empty:
-            return (forecast_plot_fig, diagnostics_plot_fig, "Error: No historical data for this specific configuration.", data_head_df, criteria_data_df, ljung_box_results_text, cleaning_summary_text)
+            return (forecast_plot_fig, diagnostics_plot_fig, "Error: No historical data for this specific configuration.", data_head_df, criteria_data_df, autocorr_test_results_text, cleaning_summary_text)
 
         # Apply log transformation to the price for modeling
         historical_subset['log_price'] = np.log(historical_subset['price'].replace(0, np.nan))
@@ -223,12 +223,12 @@ def generate_dashboard_content(
             ]
         })
 
-        # Ljung-Box Test for Serial Correlation in Residuals
+        # Autocorrelation Test for Serial Correlation in Residuals
         lb_test = acorr_ljungbox(model_fit.resid.dropna(), lags=[10], return_df=True)
         lb_stat = lb_test['lb_stat'].iloc[0]
         lb_pvalue = lb_test['lb_pvalue'].iloc[0]
-        ljung_box_results_text = (
-            f"Ljung-Box Test (lag=10):\n"
+        autocorr_test_results_text = (
+            f"Autocorrelation Test (lag=10):\n"
             f"Statistic: {lb_stat:.4f}\n"
             f"P-value: {lb_pvalue:.4f}\n\n"
             f"Interpretation: {'Residuals display independence (no significant autocorrelation).' if lb_pvalue > 0.05 else 'Residuals exhibit remaining autocorrelation.'}"
@@ -238,7 +238,7 @@ def generate_dashboard_content(
         model_summary_text = f"An error occurred: {e}"
         print(model_summary_text)
 
-    return (forecast_plot_fig, diagnostics_plot_fig, model_summary_text, data_head_df, criteria_data_df, ljung_box_results_text, cleaning_summary_text)
+    return (forecast_plot_fig, diagnostics_plot_fig, model_summary_text, data_head_df, criteria_data_df, autocorr_test_results_text, cleaning_summary_text)
 
 # --- Streamlit Interface Setup ---
 
@@ -343,7 +343,7 @@ if 'last_inputs' in st.session_state:
 
 # If inputs changed, clear the stored forecast results to avoid displaying stale data
 if inputs_changed:
-    for key in ['forecast_plot_fig', 'diagnostics_plot_fig', 'model_summary_text', 'data_head_df', 'criteria_data_df', 'ljung_box_results_text', 'cleaning_summary_text']:
+    for key in ['forecast_plot_fig', 'diagnostics_plot_fig', 'model_summary_text', 'data_head_df', 'criteria_data_df', 'autocorr_test_results_text', 'cleaning_summary_text']:
         if key in st.session_state:
             del st.session_state[key]
 
@@ -352,7 +352,7 @@ if submit_clicked or 'forecast_plot_fig' in st.session_state:
     # Run the forecast if the button was clicked
     if submit_clicked:
         with st.spinner(f"Training {selected_model_type} model and generating forecast..."):
-            forecast_plot_fig, diagnostics_plot_fig, model_summary_text, data_head_df, criteria_data_df, ljung_box_results_text, cleaning_summary_text = generate_dashboard_content(
+            forecast_plot_fig, diagnostics_plot_fig, model_summary_text, data_head_df, criteria_data_df, autocorr_test_results_text, cleaning_summary_text = generate_dashboard_content(
                 selected_region_file,
                 selected_az,
                 selected_instance,
@@ -365,7 +365,7 @@ if submit_clicked or 'forecast_plot_fig' in st.session_state:
             st.session_state.model_summary_text = model_summary_text
             st.session_state.data_head_df = data_head_df
             st.session_state.criteria_data_df = criteria_data_df
-            st.session_state.ljung_box_results_text = ljung_box_results_text
+            st.session_state.autocorr_test_results_text = autocorr_test_results_text
             st.session_state.cleaning_summary_text = cleaning_summary_text
             st.session_state.last_inputs = current_inputs
 
@@ -376,7 +376,7 @@ if submit_clicked or 'forecast_plot_fig' in st.session_state:
         "Model Summary", 
         "Training Data Head", 
         "Information Criteria (AIC/BIC)", 
-        "Ljung-Box Test",
+        "Autocorrelation Test",
         "Data Pipeline Logs"
     ])
 
@@ -401,8 +401,8 @@ if submit_clicked or 'forecast_plot_fig' in st.session_state:
         st.dataframe(st.session_state.criteria_data_df)
 
     with tab6:
-        st.subheader("Ljung-Box Autocorrelation Test Results")
-        st.text(st.session_state.ljung_box_results_text)
+        st.subheader("Autocorrelation Test Results")
+        st.text(st.session_state.autocorr_test_results_text)
 
     with tab7:
         st.subheader("Data Cleaning & Pipeline Preprocessing logs")
